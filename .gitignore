@@ -1,0 +1,14 @@
+# Ignore local virtual environment configurations
+env/
+.venv/
+
+# Ignore image datasets entirely to maintain privacy
+dataset/
+
+# Ignore compiled weights, cache, and checkpoints
+models/
+*.keras
+*.pt
+.cache/
+__pycache__/
+.DS_Store
