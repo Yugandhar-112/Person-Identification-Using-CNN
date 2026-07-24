@@ -1,24 +1,64 @@
+"""
+Live person identification.
+
+Changes vs. the original version (per professor's feedback + earlier notes):
+  1. Preprocessing filters         -> preprocessing.preprocess_face() (CLAHE)
+  2. (dataset increase happens at training time - see augment_dataset.py)
+  3. Remove guessing, add matching -> preprocessing.detect_face() runs a
+     real face detector inside the person box instead of slicing off the
+     top 35% and hoping it lands on a face
+  4. YOLOv8                        -> swapped YOLOv5 for Ultralytics YOLOv8
+     for person detection
+
+Also includes:
+  - frame skipping + downscaling for better FPS
+  - an optional, rough height gate (see calibration note below)
+"""
+
 import cv2
-import torch
 import numpy as np
+from ultralytics import YOLO
 from tensorflow.keras.models import load_model
-from tensorflow.keras.preprocessing.image import img_to_array
 
-# Load YOLOv5 model (detects persons, class 0)
-yolo_model = torch.hub.load('ultralytics/yolov5', 'yolov5s', pretrained=True, trust_repo=True)
-yolo_model.conf = 0.5  # Confidence threshold for detections
-yolo_model.iou = 0.45  # IOU threshold for non-max suppression
+from preprocessing import detect_face, preprocess_face
 
-# Load CNN face classification model
-cnn_model = load_model('models/mobilenet_face_classifier.keras')
-class_labels = ['Yugandhar'] 
-print("Models loaded. Target Tracking Active For:", class_labels)
+# ---------------- Config ----------------
+CLASS_LABEL = "Yugandhar"
+MATCH_THRESHOLD = 0.70
+PROCESS_EVERY_N_FRAMES = 2      # skip frames to keep FPS up; raise this if still choppy
+FRAME_WIDTH = 640               # downscale before feeding YOLO
 
-# Open webcam
+# ---- Optional height gate ----
+# Only meaningful if your camera is in a FIXED position/angle/distance
+# range. To calibrate: stand at a few known distances from the camera,
+# note the resulting person-box pixel height each time, then fit
+# CAL_SLOPE / CAL_INTERCEPT so estimate_height_cm() roughly reproduces
+# your real height at those distances. Treat this as a coarse filter,
+# not a precise measurement - expect several cm of error.
+USE_HEIGHT_GATE = False
+KNOWN_HEIGHT_CM = 192
+HEIGHT_TOLERANCE_CM = 12
+CAL_SLOPE = 0.42        # placeholder - replace with your own calibration
+CAL_INTERCEPT = 20.0    # placeholder - replace with your own calibration
+
+
+def estimate_height_cm(box_height_px):
+    return CAL_SLOPE * box_height_px + CAL_INTERCEPT
+
+
+# ---------------- Load models ----------------
+yolo_model = YOLO("yolov8n.pt")     # nano variant: fastest, plenty for person detection
+cnn_model = load_model("models/mobilenet_face_classifier.keras")
+
+print("Models loaded. Target Tracking Active For:", CLASS_LABEL)
+
 cap = cv2.VideoCapture(0)
 if not cap.isOpened():
     print("Error: Could not open webcam.")
     exit()
+
+frame_count = 0
+last_boxes = []  # cache of (bbox, label_text, color) so skipped frames still draw something
 
 while True:
     ret, frame = cap.read()
@@ -26,62 +66,71 @@ while True:
         print("Error: Failed to grab frame.")
         break
 
-    # Convert frame to RGB (YOLO expects RGB matrices)
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    
-    # Perform object detection with YOLO
-    results = yolo_model(rgb_frame)
-    detections = results.xyxy[0].cpu().numpy()  # Get bounding box coordinates
+    h0, w0 = frame.shape[:2]
+    scale = FRAME_WIDTH / w0
+    small_frame = cv2.resize(frame, (FRAME_WIDTH, int(h0 * scale)))
 
-    for det in detections:
-        x1, y1, x2, y2, conf, cls = det
+    frame_count += 1
+    run_inference = (frame_count % PROCESS_EVERY_N_FRAMES == 0)
 
-        if int(cls) == 0 and conf > 0.5:  # Class 0 = Person profile detection
-            x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
-            
-            # FIX: Dynamically isolate top 35% of bounding box to strip torso/clothing background noise
-            box_height = y2 - y1
-            face_bottom = int(y1 + (box_height * 0.35))
-            face = frame[y1:face_bottom, x1:x2]  # Extract tight head crop
+    if run_inference:
+        last_boxes = []
+        results = yolo_model(small_frame, classes=[0], conf=0.5, verbose=False)  # class 0 = person
 
-            if face.size == 0:
-                continue
+        for r in results:
+            for box in r.boxes:
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                # scale back up to full-res frame coordinates
+                x1, y1, x2, y2 = [int(v / scale) for v in (x1, y1, x2, y2)]
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(w0, x2), min(h0, y2)
 
-            try:
-                # Resize cropped head profile to match MobileNetV2 input dimensions (224x224)
-                face_resized = cv2.resize(face, (224, 224))
+                person_crop = frame[y1:y2, x1:x2]
+                if person_crop.size == 0:
+                    continue
 
-                # Normalize pixels and expand matrix axes to match batch expectations (1, 224, 224, 3)
-                face_array = img_to_array(face_resized)
-                face_array = np.expand_dims(face_array, axis=0) / 255.0
+                # --- Optional height pre-filter ---
+                if USE_HEIGHT_GATE:
+                    est_height = estimate_height_cm(y2 - y1)
+                    if abs(est_height - KNOWN_HEIGHT_CM) > HEIGHT_TOLERANCE_CM:
+                        last_boxes.append(((x1, y1, x2, y2), "Height mismatch", (0, 0, 255)))
+                        continue
 
-                # Generate target identification inference
-                prediction = cnn_model.predict(face_array, verbose=0)
-                score = float(prediction[0][0])  # Extract binary sigmoid scalar output value
+                # --- Real face detection instead of guessing ---
+                face_box = detect_face(person_crop)
+                if face_box is None:
+                    continue
+                fx1, fy1, fx2, fy2 = face_box
+                face_crop = person_crop[fy1:fy2, fx1:fx2]
+                if face_crop.size == 0:
+                    continue
 
-                # Single-Class Threshold Decision Engine
-                if score >= 0.70:
-                    label_text = f"{class_labels[0]} ({score * 100:.1f}%)"
-                    box_color = (0, 255, 0)  # Green box for positive recognition matches
-                else:
-                    label_text = f"Unknown Person ({(1.0 - score) * 100:.1f}%)"
-                    box_color = (0, 0, 255)  # Red box for unrecognized profiles
+                try:
+                    face_array = preprocess_face(face_crop)
+                    face_array = np.expand_dims(face_array, axis=0)
+                    prediction = cnn_model.predict(face_array, verbose=0)
+                    score = float(prediction[0][0])
 
-                # Render geometric markers and metadata text overlays onto window frames
-                cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2)
-                cv2.putText(frame, label_text, (x1, y1 - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, box_color, 2)
+                    if score >= MATCH_THRESHOLD:
+                        label_text = f"{CLASS_LABEL} ({score * 100:.1f}%)"
+                        color = (0, 255, 0)
+                    else:
+                        label_text = f"Unknown ({(1.0 - score) * 100:.1f}%)"
+                        color = (0, 0, 255)
 
-            except Exception as e:
-                print("Error during runtime classification pipeline:", e)
+                    last_boxes.append(((x1, y1, x2, y2), label_text, color))
 
-    # Display execution stream window
-    cv2.imshow('YOLOv5 + MobileNetV2 Binary Tracker', frame)
+                except Exception as e:
+                    print("Error during classification:", e)
 
-    # Terminate framework on processing 'q' key strike
+    # Draw whatever the most recent inference produced (even on skipped frames)
+    for (x1, y1, x2, y2), label_text, color in last_boxes:
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(frame, label_text, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+
+    cv2.imshow('YOLOv8 + MobileNetV2 Tracker', frame)
     if cv2.waitKey(1) & 0xFF == ord('q'):
         break
 
-# Release frame allocations and clear memory space references
 cap.release()
 cv2.destroyAllWindows()
