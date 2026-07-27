@@ -6,18 +6,37 @@ Addresses professor's feedback:
   1. Preprocessing filters         -> CLAHE lighting/contrast normalization
   3. Remove guessing, add matching -> real face detection instead of the
      old "top 35% of the person box" heuristic
+
+NOTE: originally used mediapipe's face detector, but mediapipe has
+deprecated/broken its legacy "solutions" API across recent releases
+(0.10.31+), causing AttributeError: module 'mediapipe' has no attribute
+'solutions' on many systems. Switched to OpenCV's Haar Cascade face
+detector instead.
+
+NOTE 2: this particular opencv-contrib-python build (5.0.0.93) does NOT
+ship the haarcascade XML files inside cv2/data (that folder only contains
+__init__.py). So instead of relying on cv2.data.haarcascades, we load a
+local copy of the cascade file that must sit in the project root. Get it
+via PowerShell:
+
+    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/opencv/opencv/master/data/haarcascades/haarcascade_frontalface_default.xml" -OutFile "haarcascade_frontalface_default.xml"
 """
 
+import os
 import cv2
 import numpy as np
-import mediapipe as mp
 
 IMG_SIZE = 224
 
-_mp_face_detector = mp.solutions.face_detection.FaceDetection(
-    model_selection=1,          # 1 = full-range model, better for a webcam across a room
-    min_detection_confidence=0.6
-)
+_cascade_path = os.path.join(os.path.dirname(__file__), "haarcascade_frontalface_default.xml")
+_face_cascade = cv2.CascadeClassifier(_cascade_path)
+
+if _face_cascade.empty():
+    raise RuntimeError(
+        f"Could not load Haar cascade from {_cascade_path}. "
+        "Make sure haarcascade_frontalface_default.xml is in the project root "
+        "(see the download command in this file's docstring)."
+    )
 
 
 def detect_face(crop_bgr):
@@ -33,26 +52,37 @@ def detect_face(crop_bgr):
     if crop_bgr.size == 0:
         return None
 
-    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    h, w = crop_bgr.shape[:2]
-    results = _mp_face_detector.process(rgb)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.equalizeHist(gray)  # helps Haar cascade in uneven lighting
 
-    if not results.detections:
+    faces = _face_cascade.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=5,
+        minSize=(40, 40)
+    )
+
+    if len(faces) == 0:
         return None
 
-    # Take the highest-confidence detection in this crop
-    best = max(results.detections, key=lambda d: d.score[0])
-    box = best.location_data.relative_bounding_box
+    # Take the largest detected face (closest/most prominent one)
+    fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+    return fx, fy, fx + fw, fy + fh
 
-    fx1 = max(0, int(box.xmin * w))
-    fy1 = max(0, int(box.ymin * h))
-    fx2 = min(w, int((box.xmin + box.width) * w))
-    fy2 = min(h, int((box.ymin + box.height) * h))
 
-    if fx2 <= fx1 or fy2 <= fy1:
-        return None
-
-    return fx1, fy1, fx2, fy2
+def clahe_preprocess(img):
+    """Applied to every image by ImageDataGenerator during training, so
+    training-time preprocessing matches what preprocess_face() does for
+    live inference. Kept here (rather than duplicated in train_cnn_model.py)
+    so other scripts can import it without re-running training code."""
+    img_uint8 = img.astype("uint8")
+    lab = cv2.cvtColor(img_uint8, cv2.COLOR_RGB2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    l = clahe.apply(l)
+    lab = cv2.merge((l, a, b))
+    balanced = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+    return balanced / 255.0
 
 
 def preprocess_face(face_bgr):

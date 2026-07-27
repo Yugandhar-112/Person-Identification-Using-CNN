@@ -12,18 +12,19 @@ Changes vs. the original version (per professor's feedback):
      since a larger dataset can now support it without overfitting as badly
 
 NOTE ON FOLDER STRUCTURE:
-  dataset/train/Yugandhar/...
-  dataset/train/Others/...
+  dataset/train_augmented/Yugandhar/...
+  dataset/train_augmented/Unknown/...
   dataset/validation/Yugandhar/...
-  dataset/validation/Others/...
+  dataset/validation/Unknown/...
 
-  Run augment_dataset.py first if you want the augmented copies to be
-  part of what these folders point to.
+  Run augment_dataset.py first to populate train_augmented/. Validation
+  stays un-augmented on purpose, so accuracy numbers are honest.
 """
 
 import os
 import cv2
 import numpy as np
+import tensorflow as tf
 from tensorflow.keras.applications import MobileNetV2
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import GlobalAveragePooling2D, Dense, Dropout
@@ -31,29 +32,16 @@ from tensorflow.keras.preprocessing.image import ImageDataGenerator
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
 from tensorflow.keras.optimizers import Adam
 
-from preprocessing import IMG_SIZE
+from preprocessing import IMG_SIZE, clahe_preprocess
 
 BATCH_SIZE = 8            # was 2 - too small a batch gives noisy, unstable gradients
 EPOCHS_PHASE1 = 20        # frozen base
 EPOCHS_PHASE2 = 15        # fine-tune last layers (skip this phase if your dataset is still small)
-TRAIN_PATH = os.path.join("dataset", "train")
-VAL_PATH = os.path.join("dataset", "validation")
+TRAIN_PATH = os.path.join("dataset", "train_augmented")
+VAL_PATH = os.path.join("dataset", "validation")   # left un-augmented, on purpose
 MODEL_SAVE_PATH = "models/mobilenet_face_classifier.keras"
 
 os.makedirs(os.path.dirname(MODEL_SAVE_PATH), exist_ok=True)
-
-
-def clahe_preprocess(img):
-    """Applied to every image by ImageDataGenerator before it hits the
-    model, so training-time preprocessing matches live_detection.py exactly."""
-    img_uint8 = img.astype("uint8")
-    lab = cv2.cvtColor(img_uint8, cv2.COLOR_RGB2LAB)
-    l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-    l = clahe.apply(l)
-    lab = cv2.merge((l, a, b))
-    balanced = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-    return balanced / 255.0
 
 
 train_gen = ImageDataGenerator(
@@ -83,7 +71,7 @@ val_gen = ImageDataGenerator(
 
 print("Class indices:", train_gen.class_indices)
 # Confirm this matches the label handling in live_detection.py
-# (expect something like {'Others': 0, 'Yugandhar': 1})
+# (expect something like {'Unknown': 0, 'Yugandhar': 1})
 
 # ---- Phase 1: train the classifier head on top of a frozen MobileNetV2 ----
 base_model = MobileNetV2(include_top=False, input_shape=(IMG_SIZE, IMG_SIZE, 3), weights='imagenet')
@@ -107,17 +95,20 @@ model.fit(train_gen, validation_data=val_gen, epochs=EPOCHS_PHASE1, callbacks=ca
 
 # ---- Phase 2: unfreeze the last block of MobileNetV2 and fine-tune gently ----
 # Only worth doing once your dataset is reasonably sized (100+ images per
-# class). If you're still well under that, comment this phase out - fine-
-# tuning a huge pretrained backbone on a handful of images will overfit
-# almost instantly.
+# class). BatchNorm layers stay frozen even while the surrounding conv
+# layers unfreeze - unfreezing BatchNorm with a small batch size destabilizes
+# training (their running stats get corrupted), which is what caused the
+# accuracy collapse seen in the first fine-tune run.
 base_model.trainable = True
 for layer in base_model.layers[:-20]:
     layer.trainable = False
+for layer in base_model.layers:
+    if isinstance(layer, tf.keras.layers.BatchNormalization):
+        layer.trainable = False
 
 model.compile(optimizer=Adam(learning_rate=1e-5), loss='binary_crossentropy', metrics=['accuracy'])
 
 print("\n=== Phase 2: fine-tuning last layers ===")
 model.fit(train_gen, validation_data=val_gen, epochs=EPOCHS_PHASE2, callbacks=callbacks, verbose=1)
 
-model.save(MODEL_SAVE_PATH)
-print(f"Model saved at {MODEL_SAVE_PATH}")
+print(f"Best model already saved during training at {MODEL_SAVE_PATH}")
