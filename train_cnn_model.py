@@ -38,7 +38,7 @@ BATCH_SIZE = 8            # was 2 - too small a batch gives noisy, unstable grad
 EPOCHS_PHASE1 = 20        # frozen base
 EPOCHS_PHASE2 = 15        # fine-tune last layers (skip this phase if your dataset is still small)
 TRAIN_PATH = os.path.join("dataset", "train_augmented")
-VAL_PATH = os.path.join("dataset", "validation")   # left un-augmented, on purpose
+VAL_PATH = os.path.join("dataset", "validation_faces")   # was "validation"
 MODEL_SAVE_PATH = "models/mobilenet_face_classifier.keras"
 
 os.makedirs(os.path.dirname(MODEL_SAVE_PATH), exist_ok=True)

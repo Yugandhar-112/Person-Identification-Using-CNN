@@ -16,6 +16,7 @@ Also includes:
 """
 
 import cv2
+import time
 import numpy as np
 from ultralytics import YOLO
 from tensorflow.keras.models import load_model
@@ -59,6 +60,10 @@ if not cap.isOpened():
 
 frame_count = 0
 last_boxes = []  # cache of (bbox, label_text, color) so skipped frames still draw something
+
+# --- FPS tracking (for testing only) ---
+fps_window_start = time.time()
+fps_window_frames = 0
 
 while True:
     ret, frame = cap.read()
@@ -118,10 +123,23 @@ while True:
                         label_text = f"Unknown ({(1.0 - score) * 100:.1f}%)"
                         color = (0, 0, 255)
 
+                    # TESTING ONLY: raw score so we can judge threshold calibration
+                    # from real console output, not just the on-screen label.
+                    print(f"[score] raw={score:.3f}  -> {label_text}")
+
                     last_boxes.append(((x1, y1, x2, y2), label_text, color))
 
                 except Exception as e:
                     print("Error during classification:", e)
+
+        # TESTING ONLY: rough FPS over the last 30 *processed* frames
+        fps_window_frames += 1
+        if fps_window_frames >= 30:
+            elapsed = time.time() - fps_window_start
+            fps = fps_window_frames / elapsed if elapsed > 0 else 0.0
+            print(f"[fps] ~{fps:.1f} processed frames/sec (every {PROCESS_EVERY_N_FRAMES} frames)")
+            fps_window_frames = 0
+            fps_window_start = time.time()
 
     # Draw whatever the most recent inference produced (even on skipped frames)
     for (x1, y1, x2, y2), label_text, color in last_boxes:

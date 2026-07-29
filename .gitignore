@@ -1,4 +1,4 @@
-# Ignore local virtual environment configurations
+﻿# Ignore local virtual environment configurations
 env/
 .venv/
 
@@ -12,3 +12,7 @@ models/
 .cache/
 __pycache__/
 .DS_Store
+
+# Ignore personal debug photos captured during testing
+debug_person_crop.jpg
+debug_face_crop.jpg

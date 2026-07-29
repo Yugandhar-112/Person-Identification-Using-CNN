@@ -91,19 +91,17 @@ def preprocess_face(face_bgr):
     model compares faces on more equal footing instead of partly learning
     "lighting conditions" as a shortcut.
 
-    - CLAHE (adaptive histogram equalization) on the L channel of LAB,
-      to fix over/under-exposed frames
-    - Resize to the model's expected input size
-    - Scale to [0, 1]
+    IMPORTANT: this must match training-time preprocessing EXACTLY, including
+    step order. Keras' ImageDataGenerator resizes images to target_size
+    BEFORE calling preprocessing_function (clahe_preprocess), so CLAHE in
+    training always runs on an already-224x224 image. An earlier version of
+    this function ran CLAHE on the full-resolution crop and resized
+    afterward - with tileGridSize=(8,8), that meant each CLAHE tile covered
+    a very different amount of actual face detail than during training,
+    so the model was seeing inputs unlike anything it trained on. Fixed by
+    resizing FIRST, then calling the exact same clahe_preprocess() used by
+    the training generator, so both paths are now guaranteed identical.
     """
-    lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB)
-    l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-    l = clahe.apply(l)
-    lab = cv2.merge((l, a, b))
-    balanced = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-
-    resized = cv2.resize(balanced, (IMG_SIZE, IMG_SIZE))
-    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-    array = rgb.astype("float32") / 255.0
-    return array
+    resized_bgr = cv2.resize(face_bgr, (IMG_SIZE, IMG_SIZE))
+    rgb_uint8 = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+    return clahe_preprocess(rgb_uint8)
